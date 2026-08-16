@@ -132,6 +132,37 @@ function extractRawArguments(content: string): string {
     return trailing;
 }
 
+const WXP_MESSAGE_CACHE_TYPE = "pi-gsd-wxp-message";
+
+type WxpTextBlock = {
+    index: number;
+    text: string;
+};
+
+type WxpMessageCache =
+    | { timestamp: number; kind: "string"; content: string }
+    | { timestamp: number; kind: "blocks"; blocks: WxpTextBlock[] };
+
+function isWxpTextBlock(value: unknown): value is WxpTextBlock {
+    if (!value || typeof value !== "object") return false;
+    const block = value as Record<string, unknown>;
+    return typeof block.index === "number" && typeof block.text === "string";
+}
+
+function isWxpMessageCache(value: unknown): value is WxpMessageCache {
+    if (!value || typeof value !== "object") return false;
+    const cache = value as Record<string, unknown>;
+    if (typeof cache.timestamp !== "number") return false;
+    if (cache.kind === "string") return typeof cache.content === "string";
+    return cache.kind === "blocks"
+        && Array.isArray(cache.blocks)
+        && cache.blocks.every(isWxpTextBlock);
+}
+
+function wxpFailureFallback(): string {
+    return "> ⚠️ **GSD workflow error:** The workflow was not expanded. Correct the command and submit it again.";
+}
+
 export default function (pi: ExtensionAPI) {
     /** Resolve a single <gsd-include> match: file lookup + selector extraction. */
     function resolveGsdInclude(
@@ -229,75 +260,25 @@ export default function (pi: ExtensionAPI) {
         return result;
     }
 
-    // ── context: <gsd-include> injection ────────────────────────────────────────
-    // Fires AFTER template expansion, before each LLM call.
-    // Scans user messages for <gsd-include path="..." select="..." /> tags,
-    // resolves files, applies selectors, replaces tags with content.
-    // On ANY failure: red error + return empty messages to block the LLM call.
+    // ── context: one-shot WXP processing ─────────────────────────────────────────
+    // Context messages are cloned for every provider call, so cache each transformed
+    // user message in the append-only session before a later call can replay it.
     pi.on("context", async (event, ctx) => {
         const includePattern = /<gsd-include\s+path="([^"]+)"(?:\s+select="([^"]*)")?\s*\/>/g;
-
-        // Package harness fallback path
         const extFile = typeof __filename !== "undefined" ? __filename : "";
-        const pkgHarness = extFile
-            ? join(dirname(extFile), "..", "gsd")
-            : "";
+        const pkgHarness = extFile ? join(dirname(extFile), "..", "gsd") : "";
+        const pkgRoot = join(dirname(extFile), "..");
+        const cachedMessages = new Map<number, WxpMessageCache>();
 
-        const errors: string[] = [];
-        const messages = event.messages;
-
-		// Capture raw arguments from ORIGINAL message before include resolution corrupts it
-		const rawArgsMap = new Map<number, string>();
-		messages.forEach((msg, i) => {
-			if (msg.role !== "user") return;
-			const text = typeof msg.content === "string" ? msg.content
-				: Array.isArray(msg.content) ? (msg.content as Array<{type:string;text?:string}>).filter(b => b.type === "text").map(b => b.text ?? "").join("\n")
-				: "";
-			rawArgsMap.set(i, extractRawArguments(text));
-		});
-
-        for (const msg of messages) {
-            if (msg.role !== "user") continue;
-
-            // Handle both string content and content block arrays
-            if (typeof msg.content === "string") {
-                const includes = [...msg.content.matchAll(includePattern)];
-                if (includes.length === 0) continue;
-
-                let transformed = msg.content;
-                for (const match of includes) {
-                    const replacement = resolveGsdInclude(match, ctx.cwd, pkgHarness, errors);
-                    if (replacement === null) continue;
-                    transformed = transformed.replace(match[0], replacement);
-                }
-                msg.content = transformed;
-            } else if (Array.isArray(msg.content)) {
-                for (const block of msg.content) {
-                    if (block.type !== "text" || !block.text) continue;
-                    const includes = [...block.text.matchAll(includePattern)];
-                    if (includes.length === 0) continue;
-
-                    let transformed = block.text;
-                    for (const match of includes) {
-                        const replacement = resolveGsdInclude(match, ctx.cwd, pkgHarness, errors);
-                        if (replacement === null) continue;
-                        transformed = transformed.replace(match[0], replacement);
-                    }
-                    block.text = transformed;
-                }
+        for (const entry of ctx.sessionManager.getBranch()) {
+            if (
+                entry.type === "custom"
+                && entry.customType === WXP_MESSAGE_CACHE_TYPE
+                && isWxpMessageCache(entry.data)
+            ) {
+                cachedMessages.set(entry.data.timestamp, entry.data);
             }
         }
-
-        if (errors.length > 0) {
-            ctx.ui.notify("\u274c GSD include failed:\n" + errors.map((e) => "  \u2022 " + e).join("\n"), "error");
-            // Fall through with whatever was resolved — broken tags replaced by
-            // inline error text above, so the LLM can respond and explain.
-        }
-
-        // ── WXP post-processing: run after <gsd-include> resolution (WXP-14) ──
-        // Load global + project settings (HRN-06, HRN-07)
-        const extFile2 = typeof __filename !== "undefined" ? __filename : "";
-        const pkgRoot2 = join(dirname(extFile2), "..");
 
         type SettingsFile = {
             shellAllowlist?: string[];
@@ -316,11 +297,6 @@ export default function (pi: ExtensionAPI) {
         };
         const globalSettings = loadSettings(join(homedir(), ".gsd", "pi-gsd-settings.json"));
         const projectSettings = loadSettings(join(ctx.cwd, ".pi", "gsd", "pi-gsd-settings.json"));
-        const mergedAllowlist = [
-            ...DEFAULT_SHELL_ALLOWLIST,
-            ...(globalSettings.shellAllowlist ?? []),
-            ...(projectSettings.shellAllowlist ?? []),
-        ];
         const wxpSecurity: WxpSecurityConfig = {
             trustedPaths: [
                 ...(globalSettings.trustedPaths ?? []),
@@ -332,7 +308,13 @@ export default function (pi: ExtensionAPI) {
                 ...(globalSettings.untrustedPaths ?? []),
                 ...(projectSettings.untrustedPaths ?? []),
             ],
-            shellAllowlist: [...new Set(mergedAllowlist)],
+            shellAllowlist: [
+                ...new Set([
+                    ...DEFAULT_SHELL_ALLOWLIST,
+                    ...(globalSettings.shellAllowlist ?? []),
+                    ...(projectSettings.shellAllowlist ?? []),
+                ]),
+            ],
             shellBanlist: [
                 ...(globalSettings.shellBanlist ?? []),
                 ...(projectSettings.shellBanlist ?? []),
@@ -340,68 +322,96 @@ export default function (pi: ExtensionAPI) {
             shellTimeoutMs: projectSettings.shellTimeoutMs ?? globalSettings.shellTimeoutMs ?? 30_000,
         };
 
-        // Snapshot message content before WXP mutations — used to restore on error
-        // so the LLM still receives something instead of an empty messages array.
-        const preWxpSnapshots = new Map<number, string | Array<{type:string;text?:string}>>();
-        for (let msgIdx = 0; msgIdx < messages.length; msgIdx++) {
-            const msg = messages[msgIdx];
+        const processText = (text: string, rawArgs: string): string => {
+            const errors: string[] = [];
+            let transformed = text;
+            for (const match of text.matchAll(includePattern)) {
+                const replacement = resolveGsdInclude(match, ctx.cwd, pkgHarness, errors);
+                if (replacement !== null) transformed = transformed.replace(match[0], replacement);
+            }
+
+            if (errors.length > 0) {
+                ctx.ui.notify(`❌ GSD include failed:\n${errors.map((error) => `  • ${error}`).join("\n")}`, "error");
+            }
+            if (!transformed.includes("<gsd-")) return transformed;
+
+            try {
+                const virtualPath = join(ctx.cwd, ".pi", "gsd", "workflows", "_message.md");
+                return processWxpTrustedContent(
+                    transformed,
+                    virtualPath,
+                    wxpSecurity,
+                    ctx.cwd,
+                    pkgRoot,
+                    rawArgs,
+                    (message, level) => ctx.ui.notify(message, level === "error" ? "error" : "info"),
+                );
+            } catch (error) {
+                if (error instanceof WxpProcessingError) {
+                    ctx.ui.notify(error.message, "error");
+                    return wxpFailureFallback();
+                }
+                throw error;
+            }
+        };
+
+        for (const msg of event.messages) {
             if (msg.role !== "user") continue;
-            if (typeof msg.content === "string" && msg.content.includes("<gsd-")) {
-                preWxpSnapshots.set(msgIdx, msg.content);
-            } else if (Array.isArray(msg.content)) {
-                const blocks = msg.content as Array<{type:string;text?:string}>;
-                if (blocks.some(b => b.type === "text" && b.text?.includes("<gsd-"))) {
-                    preWxpSnapshots.set(msgIdx, blocks.map(b => ({ ...b })));
+            const cached = cachedMessages.get(msg.timestamp);
+
+            if (typeof msg.content === "string") {
+                if (cached?.kind === "string") {
+                    msg.content = cached.content;
+                    continue;
                 }
+                if (!msg.content.includes("<gsd-")) continue;
+
+                const content = processText(msg.content, extractRawArguments(msg.content));
+                const record: WxpMessageCache = { timestamp: msg.timestamp, kind: "string", content };
+                cachedMessages.set(msg.timestamp, record);
+                pi.appendEntry(WXP_MESSAGE_CACHE_TYPE, record);
+                msg.content = content;
+                continue;
             }
+
+            if (!Array.isArray(msg.content)) continue;
+            const blocks = msg.content as Array<{ type: string; text?: string }>;
+            if (cached?.kind === "blocks") {
+                const cachedBlocks = new Map(cached.blocks.map((block) => [block.index, block.text]));
+                for (let index = 0; index < blocks.length; index++) {
+                    const block = blocks[index];
+                    const cachedText = cachedBlocks.get(index);
+                    if (block.type === "text" && cachedText !== undefined) block.text = cachedText;
+                }
+                continue;
+            }
+            if (!blocks.some((block) => block.type === "text" && block.text?.includes("<gsd-"))) continue;
+
+            const rawArgs = extractRawArguments(
+                blocks
+                    .filter((block) => block.type === "text")
+                    .map((block) => block.text ?? "")
+                    .join("\n"),
+            );
+            const transformedBlocks: WxpTextBlock[] = [];
+            for (let index = 0; index < blocks.length; index++) {
+                const block = blocks[index];
+                if (block.type !== "text" || block.text === undefined) continue;
+                const text = block.text.includes("<gsd-") ? processText(block.text, rawArgs) : block.text;
+                block.text = text;
+                transformedBlocks.push({ index, text });
+            }
+
+            const record: WxpMessageCache = {
+                timestamp: msg.timestamp,
+                kind: "blocks",
+                blocks: transformedBlocks,
+            };
+            cachedMessages.set(msg.timestamp, record);
+            pi.appendEntry(WXP_MESSAGE_CACHE_TYPE, record);
         }
 
-        try {
-            for (let msgIdx = 0; msgIdx < messages.length; msgIdx++) {
-                const msg = messages[msgIdx];
-                if (msg.role !== "user") continue;
-                const rawArgs = rawArgsMap.get(msgIdx) ?? "";
-                if (typeof msg.content === "string") {
-                    if (!msg.content.includes("<gsd-")) continue;
-                    const virtualPath = join(ctx.cwd, ".pi", "gsd", "workflows", "_message.md");
-                    msg.content = processWxpTrustedContent(msg.content, virtualPath, wxpSecurity, ctx.cwd, pkgRoot2, rawArgs, (m, lv) => ctx.ui.notify(m, lv === "error" ? "error" : "info"));
-                } else if (Array.isArray(msg.content)) {
-                    for (const block of msg.content) {
-                        if (block.type !== "text" || !block.text) continue;
-                        if (!block.text.includes("<gsd-")) continue;
-                        const virtualPath = join(ctx.cwd, ".pi", "gsd", "workflows", "_message.md");
-                        block.text = processWxpTrustedContent(block.text, virtualPath, wxpSecurity, ctx.cwd, pkgRoot2, rawArgs, (m, lv) => ctx.ui.notify(m, lv === "error" ? "error" : "info"));
-                    }
-                }
-            }
-        } catch (wxpErr) {
-            if (wxpErr instanceof WxpProcessingError) {
-                ctx.ui.notify(wxpErr.message, "error");
-                // Restore pre-WXP snapshots so the LLM still gets the original
-                // message content and can respond (e.g. explain the error).
-                // WXP tags are stripped to avoid confusing the model.
-                for (let msgIdx = 0; msgIdx < messages.length; msgIdx++) {
-                    const snap = preWxpSnapshots.get(msgIdx);
-                    if (snap === undefined) continue;
-                    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                    const msg = messages[msgIdx] as any;
-                    if (typeof msg.content === "string") {
-                        msg.content = snap as string;
-                    } else if (Array.isArray(msg.content)) {
-                        const snapArr = snap as Array<{type:string;text?:string}>;
-                        const blocks = msg.content as Array<{type:string;text?:string}>;
-                        for (let bi = 0; bi < blocks.length; bi++) {
-                            const b = blocks[bi];
-                            const sb = snapArr[bi];
-                            if (b.type === "text" && sb?.text !== undefined) b.text = sb.text;
-                        }
-                    }
-                }
-            }
-            // Non-WXP error: already logged above, fall through
-        }
-
-        return { messages };
+        return { messages: event.messages };
     });
 
     // ── session_start: GSD update check ──────────────────────────────────────
